@@ -12,6 +12,7 @@ from apolo_kube_client import (
     KubeClientAuthType,
     KubeConfig,
 )
+from neuro_admin_client import parse_admin_base_url
 from yarl import URL
 
 from .config import (
@@ -55,12 +56,7 @@ class EnvironConfigFactory:
 
     def _get_platform_admin_url(self) -> URL | None:
         value = self._environ.get("NP_DISK_API_PLATFORM_ADMIN_URL")
-        if not value:
-            return None
-        try:
-            return URL(value)
-        except ValueError:
-            raise ValueError("Platform Admin URL is invalid.") from None
+        return parse_admin_base_url(value) if value else None
 
     def create_events(self, cluster_name: str) -> EventsClientConfig | None:
         if "NP_REGISTRY_EVENTS_URL" in self._environ:

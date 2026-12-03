@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 
 from apolo_events_client import EventsClientConfig
 from apolo_kube_client import KubeConfig
+from neuro_admin_client import parse_admin_base_url
 from yarl import URL
 
 
@@ -49,14 +50,7 @@ class Config:
         url = self.platform_admin_url
         if url is None:
             return
-        if url.scheme not in ("http", "https") or not url.raw_host:
-            raise ValueError(
-                "Platform Admin URL must use HTTP or HTTPS and have a host."
-            )
-        if url.raw_user is not None or url.raw_password is not None:
-            raise ValueError("Platform Admin URL must not contain credentials.")
-        if url.query or url.fragment:
-            raise ValueError("Platform Admin URL must not contain a query or fragment.")
+        parse_admin_base_url(url)
         if not self.platform_auth.url:
             raise ValueError("Platform Admin requires a Platform Auth URL.")
 
