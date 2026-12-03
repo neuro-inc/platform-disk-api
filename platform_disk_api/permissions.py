@@ -18,7 +18,7 @@ logger = logging.getLogger(__name__)
 def _evaluate_admin_permissions() -> Iterator[None]:
     try:
         yield
-    except (ClientError, TimeoutError, ValueError, KeyError, TypeError) as exc:
+    except (ClientError, TimeoutError, ValueError) as exc:
         status = exc.status if isinstance(exc, ClientResponseError) else None
         logger.warning(
             "Admin could not evaluate permissions (%s, HTTP status %s).",
@@ -41,20 +41,22 @@ def _disk_scope(uri: URL) -> tuple[str, ...]:
 async def check_admin_permission(
     client: AdminClient, username: str, permission: Permission
 ) -> None:
-    if "?" in permission.uri or "#" in permission.uri:
-        raise HTTPBadRequest(
-            text="A permission URI cannot contain a query or fragment."
-        )
     with _evaluate_admin_permissions():
-        uri = URL(permission.uri)
+        try:
+            requested = AdminPermission.from_raw_uri(permission.uri, permission.action)
+        except ValueError:
+            if "?" in permission.uri or "#" in permission.uri:
+                raise HTTPBadRequest(
+                    text="A permission URI cannot contain a query or fragment."
+                ) from None
+            raise
+        uri = requested.uri
         path = re.sub(r"/{2,}", "/", uri.path)
         if path != "/":
             path = path.rstrip("/")
         if path != uri.path:
-            uri = uri.with_path(path)
-        missing = await client.get_missing_user_permissions(
-            username, [AdminPermission(uri, permission.action)]
-        )
+            requested = AdminPermission(uri.with_path(path), requested.action)
+        missing = await client.get_missing_user_permissions(username, [requested])
     if missing:
         raise HTTPForbidden(
             text=json.dumps({"missing": [item.to_payload() for item in missing]}),
