@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 
 from apolo_events_client import EventsClientConfig
 from apolo_kube_client import KubeConfig
+from neuro_admin_client import parse_admin_base_url
 from yarl import URL
 
 
@@ -43,6 +44,15 @@ class Config:
     cluster_name: str
     enable_docs: bool = False
     events: EventsClientConfig | None = None
+    platform_admin_url: URL | None = field(default=None, repr=False)
+
+    def __post_init__(self) -> None:
+        url = self.platform_admin_url
+        if url is None:
+            return
+        parse_admin_base_url(url)
+        if not self.platform_auth.url:
+            raise ValueError("Platform Admin requires a Platform Auth URL.")
 
 
 @dataclass(frozen=True)

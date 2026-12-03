@@ -34,9 +34,9 @@ from aiohttp_apispec import (
 from aiohttp_security import check_authorized
 from apolo_kube_client import KubeClientSelector
 from marshmallow import Schema, fields
+from neuro_admin_client import AdminClient
 from neuro_auth_client import (
     AuthClient,
-    ClientSubTreeViewRoot,
     Permission,
     User,
     check_permissions,
@@ -50,6 +50,7 @@ from platform_disk_api.platform_deleter import ProjectDeleter
 from .config import Config, CORSConfig
 from .config_factory import EnvironConfigFactory
 from .identity import untrusted_user
+from .permissions import check_admin_permission, get_admin_disk_read_filter
 from .schema import ClientErrorSchema, DiskRequestSchema, DiskSchema
 from .service import (
     Disk,
@@ -65,6 +66,7 @@ from .service import (
 
 logger = logging.getLogger(__name__)
 
+ADMIN_CLIENT_KEY = aiohttp.web.AppKey("admin_client", AdminClient)
 
 ERROR_TO_HTTP_CODE = {
     DiskServiceError: HTTPNotFound.status_code,
@@ -123,6 +125,14 @@ class DiskApiHandler:
     @property
     def _auth_client(self) -> AuthClient:
         return self._app["auth_client"]
+
+    async def _check_permission(self, request: Request, permission: Permission) -> None:
+        admin_client = self._app.get(ADMIN_CLIENT_KEY)
+        if admin_client is None:
+            await check_permissions(request, [permission])
+        else:
+            username = await check_authorized(request)
+            await check_admin_permission(admin_client, username, permission)
 
     async def _get_untrusted_user(self, request: Request) -> User:
         identity = await untrusted_user(request)
@@ -210,13 +220,11 @@ class DiskApiHandler:
         payload = await request.json()
 
         disk_request = DiskRequestSchema().load(payload)
-        await check_permissions(
+        await self._check_permission(
             request,
-            [
-                self._get_disks_write_perm(
-                    user, disk_request.org_name, disk_request.project_name
-                )
-            ],
+            self._get_disks_write_perm(
+                user, disk_request.org_name, disk_request.project_name
+            ),
         )
 
         project_used_storage = await self._get_project_used_storage(disk_request)
@@ -235,9 +243,6 @@ class DiskApiHandler:
         disk = await self._service.create_disk(disk_request, user.name)
         resp_payload = DiskSchema().dump(disk)
         return json_response(resp_payload, status=HTTPCreated.status_code)
-
-    def _check_disk_read_perm(self, disk: Disk, tree: ClientSubTreeViewRoot) -> bool:
-        return tree.allows(self._get_disk_read_perm(disk))
 
     @docs(
         tags=["disks"],
@@ -261,7 +266,7 @@ class DiskApiHandler:
     )
     async def handle_get_disk(self, request: Request) -> Response:
         disk = await self._resolve_disk_from_request(request)
-        await check_permissions(request, [self._get_disk_read_perm(disk)])
+        await self._check_permission(request, self._get_disk_read_perm(disk))
         resp_payload = DiskSchema().dump(disk)
         return json_response(resp_payload, status=HTTPOk.status_code)
 
@@ -269,9 +274,15 @@ class DiskApiHandler:
     @response_schema(DiskSchema(many=True), 200)
     async def handle_list_disks(self, request: Request) -> Response:
         username = await check_authorized(request)
-        tree = await self._auth_client.get_permissions_tree(
-            username, self._disk_cluster_uri
-        )
+        admin_client = self._app.get(ADMIN_CLIENT_KEY)
+        allows: Callable[[Permission], bool]
+        if admin_client is None:
+            tree = await self._auth_client.get_permissions_tree(
+                username, self._disk_cluster_uri
+            )
+            allows = tree.allows
+        else:
+            allows = await get_admin_disk_read_filter(admin_client, username)
         org_name = request.query["org_name"]
         project_name = request.query["project_name"]
         disks = [
@@ -280,7 +291,7 @@ class DiskApiHandler:
                 org_name=org_name,
                 project_name=project_name,
             )
-            if self._check_disk_read_perm(disk, tree)
+            if allows(self._get_disk_read_perm(disk))
         ]
         resp_payload = DiskSchema(many=True).dump(disks)
         return json_response(resp_payload, status=HTTPOk.status_code)
@@ -306,7 +317,7 @@ class DiskApiHandler:
     )
     async def handle_delete_disk(self, request: Request) -> Response:
         disk = await self._resolve_disk_from_request(request)
-        await check_permissions(request, [self._get_disk_write_perm(disk)])
+        await self._check_permission(request, self._get_disk_write_perm(disk))
         await self._service.remove_disk(disk)
         raise HTTPNoContent
 
@@ -385,6 +396,15 @@ async def create_app(config: Config) -> aiohttp.web.Application:
                 app=app, auth_client=auth_client, auth_scheme=AuthScheme.BEARER
             )
             app["disk_app"]["auth_client"] = auth_client
+            if config.platform_admin_url is not None:
+                app["disk_app"][
+                    ADMIN_CLIENT_KEY
+                ] = await exit_stack.enter_async_context(
+                    AdminClient(
+                        base_url=config.platform_admin_url,
+                        service_token=config.platform_auth.token,
+                    )
+                )
 
             logger.info("Initializing Kubernetes client")
             kube_client_selector = await exit_stack.enter_async_context(

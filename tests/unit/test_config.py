@@ -58,6 +58,7 @@ def test_create_custom(cert_authority_path: str, token_path: str) -> None:
         "NP_DISK_API_HOST": "0.0.0.0",
         "NP_DISK_API_PORT": 8080,
         "NP_DISK_API_PLATFORM_AUTH_URL": "http://platformauthapi/api/v1",
+        "NP_DISK_API_PLATFORM_ADMIN_URL": "http://platform-admin:8080/apis/admin/v1",
         "NP_DISK_API_PLATFORM_AUTH_TOKEN": "platform-auth-token",
         "NP_DISK_API_K8S_API_URL": "https://localhost:8443",
         "NP_DISK_API_K8S_AUTH_TYPE": "token",
@@ -100,7 +101,34 @@ def test_create_custom(cert_authority_path: str, token_path: str) -> None:
         cluster_name="default",
         cors=CORSConfig(["https://domain1.com", "http://do.main"]),
         enable_docs=True,
+        platform_admin_url=URL("http://platform-admin:8080/apis/admin/v1"),
     )
+
+
+@pytest.mark.parametrize(
+    ("auth_url", "admin_url", "error"),
+    [
+        ("-", "http://admin", "requires a Platform Auth URL"),
+        ("http://auth", "ftp://admin", "must use HTTP or HTTPS"),
+        ("http://auth", "http://user:password@admin", "must not contain credentials"),
+        ("http://auth", "http://admin?token=password", "query or fragment"),
+        ("http://auth", "http://user:password@admin:bad", "is invalid"),
+    ],
+)
+def test_invalid_admin_url(auth_url: str, admin_url: str, error: str) -> None:
+    environ = {
+        "NP_DISK_API_PLATFORM_AUTH_URL": auth_url,
+        "NP_DISK_API_PLATFORM_AUTH_TOKEN": TOKEN,
+        "NP_DISK_API_PLATFORM_ADMIN_URL": admin_url,
+        "NP_DISK_API_K8S_API_URL": "https://localhost:8443",
+        "NP_DISK_API_STORAGE_LIMIT_PER_PROJECT": "444",
+        "NP_CLUSTER_NAME": "default",
+    }
+
+    with pytest.raises(ValueError, match=error) as exc_info:
+        EnvironConfigFactory(environ).create()
+
+    assert "password" not in str(exc_info.value)
 
 
 def test_create_disk_usage_watcher() -> None:
