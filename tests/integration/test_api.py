@@ -850,3 +850,72 @@ class TestApi:
             params={"project_name": project, "org_name": org},
         ) as resp:
             assert resp.status == HTTPNotFound.status_code
+
+    @pytest.mark.parametrize("scope", ["none", "project", "org", "cluster", "read"])
+    async def test_project_grant_isolation(
+        self,
+        disk_api: DiskApiEndpoints,
+        client: aiohttp.ClientSession,
+        regular_user_factory: Callable[..., Awaitable[_User]],
+        auth_client: AuthClient,
+        admin_token: str,
+        cluster_name: str,
+        project: str,
+        org: str,
+        scope: str,
+    ) -> None:
+        owner = await regular_user_factory(project_name=project, org_name=org)
+        caller = await regular_user_factory(skip_grant=True)
+        if scope != "none":
+            cluster = "other" if scope == "cluster" else cluster_name
+            grant_org = f"{org}2" if scope == "org" else org
+            grant_project = f"{project}2" if scope == "project" else project
+            permission = Permission(
+                uri=f"disk://{cluster}/{grant_org}/{grant_project}",
+                action="read" if scope == "read" else "write",
+            )
+            await auth_client.grant_user_permissions(
+                caller.name, [permission], token=admin_token
+            )
+        params = {"org_name": org, "project_name": project}
+        payload = {**params, "storage": 500}
+        async with client.post(
+            disk_api.disk_url,
+            json={**payload, "name": "test-name"},
+            headers=owner.headers,
+        ) as resp:
+            assert resp.status == HTTPCreated.status_code
+            disk = DiskSchema().load(await resp.json())
+        try:
+            async with client.post(
+                disk_api.disk_url, json=payload, headers=caller.headers
+            ) as resp:
+                assert resp.status == HTTPForbidden.status_code
+            async with client.get(
+                disk_api.disk_url, params=params, headers=caller.headers
+            ) as resp:
+                assert resp.status == HTTPOk.status_code
+                ids = {item["id"] for item in await resp.json()}
+                if scope == "read":
+                    assert disk.id in ids
+                else:
+                    assert not ids
+            for key in (disk.id, "test-name"):
+                url = disk_api.single_disk_url(key)
+                async with client.get(
+                    url, params=params, headers=caller.headers
+                ) as resp:
+                    if scope == "read":
+                        assert resp.status == HTTPOk.status_code
+                        assert (await resp.json())["id"] == disk.id
+                    else:
+                        assert resp.status == HTTPForbidden.status_code
+                async with client.delete(
+                    url, params=params, headers=caller.headers
+                ) as resp:
+                    assert resp.status == HTTPForbidden.status_code
+        finally:
+            async with client.delete(
+                disk_api.single_disk_url(disk.id), params=params, headers=owner.headers
+            ) as resp:
+                assert resp.status == HTTPNoContent.status_code
