@@ -118,6 +118,11 @@ jobs:
         password: ${{ github.token }}
     - name: Build Docker image
       run: make docker_build
+    - name: Report image vulnerabilities
+      uses: neuro-inc/reuse/.github/actions/trivy-image-scan@master
+      with:
+        image: platformdiskapi:latest
+        artifact-name: trivy-platform-disk-api
     - name: Upload image artifact
       uses: neuro-inc/upload-image-action@v24.4.0
       with:
