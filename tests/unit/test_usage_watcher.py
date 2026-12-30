@@ -5,7 +5,7 @@ import weakref
 from collections.abc import AsyncGenerator, Callable, Coroutine
 from datetime import datetime
 from typing import Any
-from unittest.mock import AsyncMock, Mock, call
+from unittest.mock import ANY, AsyncMock, Mock, call
 
 import pytest
 from apolo_kube_client import KubeClientUnauthorized, ResourceGone
@@ -72,6 +72,54 @@ async def test_stopped_stream_relists_after_pause(
     assert pods.watch.call_args_list == [
         call(all_namespaces=True, resource_version=v) for v in versions
     ]
+
+
+async def test_failing_watch_event_grows_pause(sleep: AsyncMock) -> None:
+    service = Mock()
+    service.mark_disk_usage = AsyncMock(side_effect=RuntimeError)
+    pods = service._kube_client_selector.host_client.core_v1.pod
+    pod = Mock(metadata=Mock(namespace="ns"))
+    pod.spec.volumes = [Mock(persistent_volume_claim=Mock(claim_name="claim"))]
+    pods.get_list = AsyncMock(
+        side_effect=[
+            Mock(items=items, metadata=Mock(resource_version="10"))
+            for items in ([], [], [pod], [pod])
+        ]
+    )
+
+    async def stream() -> AsyncGenerator[Mock]:
+        yield Mock(object=pod)
+
+    pods.watch.return_value.stream.side_effect = stream
+    sleep.side_effect = [None, None, None, asyncio.CancelledError]
+
+    with pytest.raises(asyncio.CancelledError):
+        await watch_disk_usage(service)
+
+    assert sleep.await_args_list == [call(1), call(2), call(4), call(8)]
+    assert pods.get_list.await_args_list == [call(all_namespaces=True)] * 4
+    assert pods.watch.call_count == 2
+    assert service.mark_disk_usage.await_args_list == [call("ns", "claim", ANY)] * 4
+
+
+async def test_watch_event_marks_claim_of_event(sleep: AsyncMock) -> None:
+    service = Mock()
+    service.mark_disk_usage = AsyncMock()
+    pods = service._kube_client_selector.host_client.core_v1.pod
+    pods.get_list = AsyncMock(return_value=Mock(items=[]))
+    pod = Mock(metadata=Mock(namespace="ns"))
+    pod.spec.volumes = [Mock(persistent_volume_claim=Mock(claim_name="claim"))]
+
+    async def stream() -> AsyncGenerator[Mock]:
+        yield Mock(object=pod)
+
+    pods.watch.return_value.stream.side_effect = stream
+    sleep.side_effect = asyncio.CancelledError
+
+    with pytest.raises(asyncio.CancelledError):
+        await watch_disk_usage(service)
+
+    service.mark_disk_usage.assert_awaited_once_with("ns", "claim", ANY)
 
 
 async def test_pod_list_released_before_mark_disk_usage() -> None:

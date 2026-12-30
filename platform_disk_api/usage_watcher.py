@@ -119,11 +119,11 @@ async def watch_disk_usage(service: Service) -> None:
             )
             async with aclosing(watch.stream()) as event_stream:
                 async for event in event_stream:
-                    retry_delay = 1
                     async with new_trace_cm(name="watch_disk_usage"):
                         await update_last_used(
                             service, _pod_pvcs(event.object), utc_now()
                         )
+                    retry_delay = 1
             logger.info("Pod watch stream stopped")
             resource_version = None
         except asyncio.CancelledError:
@@ -133,6 +133,7 @@ async def watch_disk_usage(service: Service) -> None:
         except KubeClientUnauthorized:
             logger.info("Kube client unauthorized")
         except Exception:
+            resource_version = None
             logger.exception("Failed to update disk usage")
         retry_delay = await _pause_before_retry(retry_delay)
 
