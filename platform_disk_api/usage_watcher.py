@@ -12,6 +12,7 @@ from apolo_kube_client import (
     KubeClientSelector,
     KubeClientUnauthorized,
     ResourceGone,
+    V1Pod,
 )
 from neuro_logging import init_logging, new_trace_cm, setup_sentry
 
@@ -69,29 +70,49 @@ async def get_pvc_volumes_metrics(
                     pass
 
 
-async def watch_disk_usage(service: Service) -> None:  # noqa: C901
+async def _pause_before_retry(delay: int) -> int:
+    await asyncio.sleep(delay)
+    return min(delay * 2, 60)
+
+
+def _pod_pvcs(pod: V1Pod) -> set[tuple[str, str]]:
+    assert pod.spec is not None
+    pvcs = set()
+    for volume in pod.spec.volumes:
+        if volume.persistent_volume_claim:
+            assert pod.metadata.namespace
+            pvcs.add(
+                (pod.metadata.namespace, volume.persistent_volume_claim.claim_name)
+            )
+    return pvcs
+
+
+async def _list_pod_pvcs(
+    kube_client: KubeClient,
+) -> tuple[set[tuple[str, str]], str | None, datetime]:
+    pod_list = await kube_client.core_v1.pod.get_list(all_namespaces=True)
+    now = utc_now()
+    namespace_pvcs = set()
+    for pod in pod_list.items:
+        namespace_pvcs.update(_pod_pvcs(pod))
+    return namespace_pvcs, pod_list.metadata.resource_version, now
+
+
+async def _list_disk_usage(service: Service, kube_client: KubeClient) -> str | None:
+    async with new_trace_cm(name="watch_disk_usage_start"):
+        namespace_pvcs, resource_version, now = await _list_pod_pvcs(kube_client)
+        await update_last_used(service, namespace_pvcs, now)
+        return resource_version
+
+
+async def watch_disk_usage(service: Service) -> None:
     resource_version: str | None = None
     kube_client = service._kube_client_selector.host_client
+    retry_delay = 1
     while True:
         try:
             if resource_version is None:
-                async with new_trace_cm(name="watch_disk_usage_start"):
-                    pod_list = await kube_client.core_v1.pod.get_list(
-                        all_namespaces=True
-                    )
-                    now = utc_now()
-                    namespace_pvcs = set()
-                    for pod in pod_list.items:
-                        assert pod.spec is not None
-                        for pvc_claim_name in [
-                            v.persistent_volume_claim.claim_name
-                            for v in pod.spec.volumes
-                            if v.persistent_volume_claim
-                        ]:
-                            assert pod.metadata.namespace
-                            namespace_pvcs.add((pod.metadata.namespace, pvc_claim_name))
-                    await update_last_used(service, namespace_pvcs, now)
-                    resource_version = pod_list.metadata.resource_version
+                resource_version = await _list_disk_usage(service, kube_client)
 
             watch = kube_client.core_v1.pod.watch(
                 all_namespaces=True, resource_version=resource_version
@@ -99,19 +120,12 @@ async def watch_disk_usage(service: Service) -> None:  # noqa: C901
             async with aclosing(watch.stream()) as event_stream:
                 async for event in event_stream:
                     async with new_trace_cm(name="watch_disk_usage"):
-                        namespace_pvcs = set()
-                        assert event.object.spec is not None
-                        for pvc_claim_name in [
-                            v.persistent_volume_claim.claim_name
-                            for v in event.object.spec.volumes
-                            if v.persistent_volume_claim
-                        ]:
-                            assert event.object.metadata.namespace is not None
-                            namespace_pvcs.add(
-                                (event.object.metadata.namespace, pvc_claim_name)
-                            )
-                        await update_last_used(service, namespace_pvcs, utc_now())
-
+                        await update_last_used(
+                            service, _pod_pvcs(event.object), utc_now()
+                        )
+                    retry_delay = 1
+            logger.info("Pod watch stream stopped")
+            resource_version = None
         except asyncio.CancelledError:
             raise
         except ResourceGone:
@@ -119,11 +133,14 @@ async def watch_disk_usage(service: Service) -> None:  # noqa: C901
         except KubeClientUnauthorized:
             logger.info("Kube client unauthorized")
         except Exception:
+            resource_version = None
             logger.exception("Failed to update disk usage")
+        retry_delay = await _pause_before_retry(retry_delay)
 
 
 async def watch_used_bytes(service: Service, check_interval: float = 60) -> None:
     kube_client = service._kube_client_selector.host_client
+    retry_delay = 1
     while True:
         try:
             async with new_trace_cm(name="watch_used_bytes"):
@@ -135,14 +152,18 @@ async def watch_used_bytes(service: Service, check_interval: float = 60) -> None
                             )
                         except DiskNotFound:
                             pass
-            await asyncio.sleep(check_interval)
         except asyncio.CancelledError:
             raise
         except Exception:
             logger.exception("Failed to update used bytes")
+            retry_delay = await _pause_before_retry(retry_delay)
+        else:
+            retry_delay = 1
+            await asyncio.sleep(check_interval)
 
 
 async def watch_lifespan_ended(service: Service, check_interval: float = 600) -> None:
+    retry_delay = 1
     while True:
         try:
             async with new_trace_cm(name="watch_lifespan_ended"):
@@ -152,11 +173,14 @@ async def watch_lifespan_ended(service: Service, check_interval: float = 600) ->
                     lifespan_start = disk.last_usage or disk.created_at
                     if lifespan_start + disk.life_span < utc_now():
                         await service.remove_disk(disk)
-            await asyncio.sleep(check_interval)
         except asyncio.CancelledError:
             raise
         except Exception:
             logger.exception("Failed to check lifespan")
+            retry_delay = await _pause_before_retry(retry_delay)
+        else:
+            retry_delay = 1
+            await asyncio.sleep(check_interval)
 
 
 async def async_main(config: DiskUsageWatcherConfig) -> None:
