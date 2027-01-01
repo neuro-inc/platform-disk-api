@@ -1,0 +1,20 @@
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "platformDisks.fullname" . }}
+  labels: {{ include "platformDisks.labels.standard" . | nindent 4 }}
+    platform.apolo.us/aggregate: "true"
+rules:
+- apiGroups:
+  - "neuromation.io"
+  resources:
+  - disknamings
+  verbs:
+  - create
+  - delete
+  - deletecollection
+  - patch
+  - update
+  - get
+  - list
+  - watch

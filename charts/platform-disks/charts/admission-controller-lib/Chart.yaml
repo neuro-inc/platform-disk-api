@@ -1,0 +1,7 @@
+apiVersion: v2
+appVersion: 0.2.0
+description: A Helm library chart that provides partial templates for an admission
+  controller
+name: admission-controller-lib
+type: library
+version: 0.2.0

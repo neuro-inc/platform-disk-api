@@ -1,0 +1,10 @@
+{
+  "source_revision": "96a5a782584e8debc48a0d6e3eaf1aa406b345d1",
+  "chart_version": "27.1.0-dev.53186896300",
+  "charts": [
+    {
+      "name": "platform-disks",
+      "sha256": "8f62bbd6f7c4571852d102e1fdb72bb82e051a3f0407866d0c30022b043633b8"
+    }
+  ]
+}
